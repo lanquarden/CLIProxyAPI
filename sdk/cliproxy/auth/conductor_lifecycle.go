@@ -1374,6 +1374,54 @@ func (m *Manager) forgetWeightedAuthUpTo(authID string, maxEpoch, maxGen uint64)
 	}
 }
 
+// A store snapshot need not include runtime health. Carry only local probe
+// state for the same grant, never the registration epoch: a prepared request
+// must still revalidate against the new registration before dispatch.
+func restoreReloadedProbes(prev, auth *Auth, now time.Time) {
+	if isAuthDisabled(prev) || isAuthDisabled(auth) || prev.Provider != "codex" || auth.Provider != prev.Provider ||
+		len(prev.ModelStates) == 0 || auth.AuthKind() != AuthKindOAuth || (authAccessToken(auth) == "" && authRefreshToken(auth) == "") ||
+		(auth.CredentialVersion != 0 && auth.CredentialVersion != prev.CredentialVersion) || CredentialsChanged(prev, auth) {
+		return
+	}
+	for _, key := range append([]string{"base_url", "client_id", "session_token"}, quotaObservationIdentityKeys...) {
+		if !reflect.DeepEqual(prev.Metadata[key], auth.Metadata[key]) || authAttribute(prev, key) != authAttribute(auth, key) {
+			return
+		}
+	}
+	// Adding the first model bypasses the selector's auth-level fallback.
+	// Keep an indefinite block intact and fence timed blocks across all models.
+	var retry time.Time
+	if len(auth.ModelStates) == 0 && !hasUnauthorizedAuthFailure(auth) {
+		blocked, _, until := availabilityBlock(auth.Unavailable, auth.Quota.Exceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now)
+		if blocked && until.IsZero() {
+			return
+		}
+		retry = until
+	}
+	for model, state := range prev.ModelStates {
+		if state == nil || (state.transientProbeDelay == 0 && !state.hasLiveProbeOwner()) {
+			continue
+		}
+		if auth.ModelStates == nil {
+			auth.ModelStates = make(map[string]*ModelState)
+		}
+		auth.credentialRetryAfter = laterTime(auth.credentialRetryAfter, retry)
+		loaded := auth.ModelStates[model]
+		// Never turn a protected failure (including an indefinite block) into
+		// a timed transient retry. The outstanding lease still fences overlap.
+		protected := loaded != nil && (loaded.Status == StatusDisabled || loaded.Quota.Exceeded ||
+			(loaded.Unavailable && loaded.NextRetryAfter.IsZero()) ||
+			(loaded.LastError != nil && !isTransientCooldownStatus(statusCodeFromResult(loaded.LastError))))
+		if !protected {
+			loaded = mergeModelState(loaded, state.Clone())
+			auth.ModelStates[model] = loaded
+		}
+		if state.hasLiveProbeOwner() {
+			loaded.transientProbeOwner = state.transientProbeOwner
+		}
+	}
+}
+
 // Load resets manager state from the backing store.
 func (m *Manager) Load(ctx context.Context) error {
 	// Exclude complete Save/publication transactions, including new registrations
@@ -1429,6 +1477,16 @@ func (m *Manager) Load(ctx context.Context) error {
 		auth.localModelManager = nil
 		if m.usesPublishedModelRoutes(auth) {
 			auth.localModelManager = m
+		}
+		if auth.Provider == "codex" {
+			// In-memory stores may return clones, but leases belong to this manager.
+			for _, state := range auth.ModelStates {
+				if state != nil {
+					state.transientProbeDelay = 0
+					state.transientProbeOwner = nil
+				}
+			}
+			restoreReloadedProbes(previousAuths[auth.ID], auth, now)
 		}
 		_ = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false)
 		seedInitialForceCooldownDeadlines(auth)

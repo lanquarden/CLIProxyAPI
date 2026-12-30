@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -35,9 +36,19 @@ func newInFlightTracker() *inFlightTracker {
 
 // inFlightScope represents one tracked execution until its end is called.
 type inFlightScope struct {
-	tracker  *inFlightTracker
-	provider string
-	done     sync.Once
+	parent                   *inFlightScope
+	priorPick                atomic.Bool
+	singleAttempt            atomic.Bool
+	dispatched               atomic.Bool
+	probeID                  string
+	probeEpoch, probeVersion uint64
+	probeReserved            bool
+	streamExecution          bool
+	probeDrain               <-chan struct{}
+	tracker                  *inFlightTracker
+	provider                 string
+	done                     sync.Once
+	ended                    atomic.Bool
 }
 
 // setProvider updates the provider attribution of an in-flight scope without
@@ -67,6 +78,7 @@ func (s *inFlightScope) end() {
 		return
 	}
 	s.done.Do(func() {
+		s.ended.Store(true)
 		t := s.tracker
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -154,24 +166,32 @@ func (m *Manager) beginInFlight(provider string) *inFlightScope {
 	return m.inFlightTracker.begin(provider)
 }
 
-// wrapInFlightStreamResult extends an in-flight scope until the returned
-// stream finishes or ctx is canceled, whichever comes first.
+// endStream allows prompt teardown to finish before the consumer observes EOF.
+// A stalled executor keeps the reservation, not the downstream connection.
+func (s *inFlightScope) endStream() {
+	if s.probeDrain != nil {
+		select {
+		case <-s.probeDrain:
+		case <-time.After(50 * time.Millisecond):
+			go func() { <-s.probeDrain; s.end() }()
+			return
+		}
+	}
+	s.end()
+}
+
 func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFlightScope, ctx context.Context) *cliproxyexecutor.StreamResult {
 	if result == nil || scope == nil {
 		if scope != nil {
-			scope.end()
+			scope.endStream()
 		}
 		return result
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
-		// Release the in-flight scope as soon as forwarding stops (stream end
-		// or cancellation). The output channel closes only after the inner
-		// channel is fully drained so callers keep the original happens-before
-		// between stream end and upstream result bookkeeping.
-		defer scope.end()
+		defer close(out)
+		defer scope.endStream()
 		if result.Chunks == nil {
-			close(out)
 			return
 		}
 		forward := true
@@ -180,8 +200,10 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
 			case <-ctx.Done():
 				forward = false
 			case chunk, ok := <-result.Chunks:
+				if scope.singleAttempt.Load() && chunk.Err != nil {
+					chunk.Err = markContinuityTerminatedError(chunk.Err)
+				}
 				if !ok {
-					close(out)
 					return
 				}
 				select {
@@ -191,14 +213,12 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
 				}
 			}
 		}
-		// After cancellation, drain the inner channel on the same goroutine so
-		// the inner stream wrapper finishes its bookkeeping before out closes.
-		// The scope is released explicitly here before the drain can block;
-		// the deferred end above remains as the safety net for other exits.
-		scope.end()
+		if !scope.probeReserved {
+			scope.end()
+		}
+		// The inner wrapper hands off any pending executor drain before it closes.
 		for range result.Chunks {
 		}
-		close(out)
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: result.Headers, Chunks: out}
 }
@@ -213,15 +233,21 @@ func contextWithInFlightScope(ctx context.Context, scope *inFlightScope) context
 	if ctx == nil || scope == nil {
 		return ctx
 	}
+	// Host model callbacks keep the parent execution context.
+	scope.parent = inFlightScopeFromContext(ctx)
 	return context.WithValue(ctx, inFlightScopeContextKey{}, scope)
 }
 
 // updateInFlightScopeProvider re-attributes the request scope to the actually
 // selected provider after auth selection. It is a no-op without a scope.
 func updateInFlightScopeProvider(ctx context.Context, provider string) {
+	inFlightScopeFromContext(ctx).setProvider(provider)
+}
+
+func inFlightScopeFromContext(ctx context.Context) *inFlightScope {
 	if ctx == nil {
-		return
+		return nil
 	}
 	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
-	scope.setProvider(provider)
+	return scope
 }

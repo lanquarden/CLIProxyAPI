@@ -379,6 +379,8 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 		}
 
 		isCopilot := isCopilotAuth(auth)
+		preserveProbe := m.singleCodexTransientProbeEnabled() && auth.Provider == "codex" &&
+			!m.cooldownDisabledForAuth(auth)
 		for retry := 0; retry < 10; retry++ {
 			supportedModels, regEpoch = globalReg.GetModelsAndEpochForClient(authID)
 			// Before the first Copilot publication there is no catalog to reconcile against.
@@ -417,7 +419,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 				if modelStateIsClean(state) {
 					continue
 				}
-				if isModelStateActiveCooldown(state, now) {
+				if isModelStateActiveCooldown(state, now) || (preserveProbe && (state.transientProbeDelay > 0 || state.hasLiveProbeOwner())) {
 					continue
 				}
 				clonedState := state.Clone()
@@ -1591,8 +1593,10 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 
 func (m *Manager) pickViaPluginScheduler(ctx context.Context, plan PluginSchedulerPlan, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, map[string]struct{}, error) {
 	clearSchedulerSelectionID(opts.Metadata)
-	decision, errPick := plan.Pick(ctx, PluginSchedulerRequest{
+	decision, errPick := plan.pick(ctx, PluginSchedulerRequest{
 		Provider: provider, Providers: providers, Model: model, Options: opts, Candidates: candidates,
+	}, func(req *pluginapi.SchedulerPickRequest, scoped []*Auth) {
+		m.presentTransientProbeCandidate(ctx, req, scoped, model, opts)
 	})
 	if errPick != nil {
 		return nil, true, nil, errPick
@@ -3282,6 +3286,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
+		// A pending credential is temporarily unavailable, not removed from
+		// the affinity pool. The live restoration pass must make the same distinction.
+		if trackTransientAffinity && (pinnedAuthID == "" || candidate.ID == pinnedAuthID) {
+			affinityCandidates = append(affinityCandidates, candidate)
+		}
+		if m.excludeBroadProbeLocked(ctx, providers, candidate, model, opts, time.Now()) {
+			continue
+		}
 		_, used := tried[candidate.ID]
 		// Pinning restricts selection, not the eligible pool used for accounting.
 		if trackPinnedAccounting && !used {
@@ -3289,9 +3301,6 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
-		}
-		if trackTransientAffinity {
-			affinityCandidates = append(affinityCandidates, candidate)
 		}
 		if used {
 			continue
@@ -3312,6 +3321,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	)
 	if len(candidates) > 0 {
 		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
+		// A cooling singleton must not turn a waiting retry into a fresh probe.
+		if errAvailable != nil && len(candidates) == 1 && len(providers) == 1 && providers[0] == "codex" &&
+			m.singleCodexTransientProbeEnabled() && !isCountTokensOperationMetadata(opts.Metadata) &&
+			!m.cooldownDisabledForAuth(candidates[0]) && m.singleCodexForRouteLocked(ctx, candidates[0], model, opts) {
+			if scope := inFlightScopeFromContext(ctx); scope != nil {
+				scope.singleAttempt.Store(true)
+			}
+		}
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
@@ -3406,7 +3423,13 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
 							continue
 						}
+						if m.singleCodexTransientProbeEnabled() && provKey == "codex" && pinnedAuthID != "" && pinnedAuthID != cand.ID {
+							continue
+						}
 						liveAffinity = append(liveAffinity, cand)
+						if m.excludeBroadProbeLocked(ctx, providers, cand, model, opts, checkNow) {
+							continue
+						}
 						if _, used := effectiveTried[cand.ID]; used {
 							continue
 						}
@@ -3501,7 +3524,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if (m.singleCodexTransientProbeEnabled() && slices.Contains(providers, "codex")) || opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 

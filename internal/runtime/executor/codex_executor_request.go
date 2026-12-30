@@ -218,7 +218,7 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 		return nil, err
 	}
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
-	return httpClient.Do(httpReq)
+	return doCodexHTTP(httpClient, httpReq)
 }
 
 func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, rawJSON []byte, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
@@ -462,6 +462,26 @@ func decodeCodexUpstreamResponse(resp *http.Response) error {
 	return nil
 }
 
+func doCodexHTTP(client httpfetch.Doer, req *http.Request) (*http.Response, error) {
+	if !cliproxyexecutor.SingleSend(req.Context()) {
+		return client.Do(req)
+	}
+	// Keep redirect policy request-local. A non-rewindable upload also prevents
+	// net/http from retrying a POST carrying an idempotency key on a reused connection.
+	var once http.Client
+	switch c := client.(type) {
+	case *http.Client:
+		once = *c
+	case helps.StreamRequestClient:
+		once = *c.Client
+	default:
+		return nil, fmt.Errorf("codex executor: unsupported single-send client %T", client)
+	}
+	once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req.GetBody = nil
+	return once.Do(req)
+}
+
 // doCodexRequest retries a rejected zstd body once without rerunning payload rules.
 func doCodexRequest(client httpfetch.Doer, req *http.Request, upstreamBody []byte, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	return doCodexRequestWithRetryBuilder(client, req, func(ctx context.Context, method, rawURL string) (*http.Request, error) {
@@ -484,7 +504,7 @@ func doCodexRequestWithDoc(client httpfetch.Doer, req *http.Request, plainDoc *o
 func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, buildPlain func(context.Context, string, string) (*http.Request, error), prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
 	compressed := req.Header.Get("Content-Encoding") == "zstd"
-	resp, errDo := client.Do(req)
+	resp, errDo := doCodexHTTP(client, req)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -494,7 +514,7 @@ func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, bu
 	if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
 		return nil, errDecode
 	}
-	if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
+	if !compressed || cliproxyexecutor.SingleSend(req.Context()) || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
 		return resp, nil
 	}
 	if errClose := resp.Body.Close(); errClose != nil {

@@ -263,3 +263,18 @@ func NotifyContinuityWaitEnd(ctx context.Context) {
 		observer.OnContinuityWaitEnd()
 	}
 }
+
+type singleSendContextKey struct{}
+
+// WithSingleSend asks the executor not to replay this request after a send attempt.
+func WithSingleSend(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, singleSendContextKey{}, true)
+}
+
+// SingleSend reports whether executor retries are disabled for this request.
+func SingleSend(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(singleSendContextKey{}) == true
+}

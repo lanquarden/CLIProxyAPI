@@ -298,6 +298,30 @@ func (m *Manager) recordCanceledUpstreamCooldownWithStateOnly(ctx context.Contex
 	m.recordExecutionResult(context.WithoutCancel(ctx), result, auth, ephemeral)
 }
 
+// For a reserved probe, channel closure (not context cancellation) signals
+// executor teardown. Keep the reservation until the drain has really ended.
+func drainProbeStream(ctx context.Context, provider string, ch <-chan cliproxyexecutor.StreamChunk, observe func(error) bool) bool {
+	scope := inFlightScopeFromContext(ctx)
+	if scope == nil || !scope.probeReserved || ch == nil {
+		return false
+	}
+	done := make(chan struct{})
+	scope.probeDrain = done
+	go func() {
+		defer close(done)
+		var first error
+		for chunk := range ch {
+			if observe != nil && first == nil && shouldRecordCanceledUpstreamError(provider, chunk.Err) {
+				first = chunk.Err
+			}
+		}
+		if observe != nil && first != nil {
+			observe(first)
+		}
+	}()
+	return true
+}
+
 // drainCanceledStreamChunks synchronously inspects any chunks already buffered
 // in ch and then asynchronously drains remaining chunks until ch closes,
 // recording at most one canceled upstream error guarded by outcomeState.
@@ -348,6 +372,9 @@ func (m *Manager) drainCanceledStreamChunks(
 		}
 		m.recordCanceledUpstreamCooldownWithStateOnly(ctx, active, provider, resultModel, routeModel, opts, err, ephemeral, recordSeq, stateOnly)
 		return true
+	}
+	if drainProbeStream(ctx, provider, ch, tryRecord) {
+		return false
 	}
 	for {
 		select {
@@ -415,7 +442,11 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		var failed bool
 		var sawCompleted bool
 		var sawIncomplete bool
+		probe := probeSingleAttempt(ctx)
 		var completionTracker streamCompletionTracker
+		if probe {
+			completionTracker.format = sdktranslator.FromString(strings.ToLower(strings.TrimSpace(cliproxyexecutor.ResponseFormatOrSource(opts).String())))
+		}
 		var recordedSuccess bool
 		var outcomeState atomic.Int32
 		recordSuccess := func() {
@@ -431,7 +462,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			m.recordExecutionResult(recordCtx, Result{AuthID: active.ID, AccountID: active.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, startedAt: attemptStart, AccessToken: currentAccessToken(active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}, active, ephemeralResult)
 		}
 		defer func() {
-			if failed || recordedSuccess || ctx == nil || (!sawCompleted && !sawIncomplete) {
+			if failed || recordedSuccess || ctx == nil || (probe && completionTracker.terminalFailure) || (!sawCompleted && !sawIncomplete) {
 				return
 			}
 			if !errors.Is(ctx.Err(), context.Canceled) {
@@ -442,6 +473,10 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			// credential/Home execution accounting matches the normal EOF path while
 			// keeping CompletedResponse false for incomplete terminals.
 			if deliveryErr, tracked := coreusage.WaitStreamDelivery(ctx); tracked && deliveryErr == nil {
+				// Do not clear the reservation while the executor can still report an error.
+				if scope := inFlightScopeFromContext(ctx); scope != nil && scope.probeDrain != nil {
+					<-scope.probeDrain
+				}
 				recordSuccess()
 			}
 		}()
@@ -569,7 +604,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				return
 			}
 			if failed || outcomeState.Load() == streamOutcomeFailure {
-				discardStreamChunks(remaining)
+				if !drainProbeStream(ctx, provider, remaining, nil) {
+					discardStreamChunks(remaining)
+				}
 				return
 			}
 			if m.drainCanceledStreamChunks(ctx, auth, resolveAuth, provider, resultModel, routeModel, opts, ephemeralResult, executionSeq, remaining, &outcomeState) {
@@ -597,6 +634,11 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			}
 		}
 		for {
+			// An explicit error terminates forwarding, but not executor ownership.
+			if !forward && probe {
+				drainCanceledRemaining()
+				return
+			}
 			var (
 				chunk cliproxyexecutor.StreamChunk
 				open  bool
@@ -655,6 +697,14 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			}
 		}
 		if !failed && (ctx == nil || ctx.Err() == nil) {
+			if probe && completionTracker.terminalFailure {
+				emit(cliproxyexecutor.StreamChunk{Err: &Error{Code: ErrorCodeConnectionLifecycle, HTTPStatus: http.StatusBadGateway, Message: "upstream stream reported failure"}})
+				return
+			}
+			if probe && !sawCompleted && !sawIncomplete && !completionTracker.done {
+				emit(cliproxyexecutor.StreamChunk{Err: &Error{Code: ErrorCodeStreamTruncated, HTTPStatus: http.StatusBadGateway, Message: "upstream stream closed before terminal event"}})
+				return
+			}
 			recordSuccess()
 		}
 	}()
@@ -664,7 +714,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 // streamCompletionTracker buffers partial SSE/JSON lines across chunk boundaries
 // so completion and incomplete markers split across chunks are still recognized.
 type streamCompletionTracker struct {
-	lineBuf []byte
+	lineBuf               []byte
+	format                sdktranslator.Format
+	done, terminalFailure bool
 }
 
 func (s *streamCompletionTracker) Observe(payload []byte) (completed, incomplete bool) {
@@ -672,7 +724,7 @@ func (s *streamCompletionTracker) Observe(payload []byte) (completed, incomplete
 		return false, false
 	}
 	if len(s.lineBuf) == 0 && payload[len(payload)-1] == '\n' {
-		return streamPayloadCompletionFlags(payload)
+		return s.payloadFlags(payload)
 	}
 	s.lineBuf = append(s.lineBuf, payload...)
 	for {
@@ -682,7 +734,7 @@ func (s *streamCompletionTracker) Observe(payload []byte) (completed, incomplete
 		}
 		line := s.lineBuf[:idx+1]
 		s.lineBuf = s.lineBuf[idx+1:]
-		comp, incomp := streamPayloadCompletionFlags(line)
+		comp, incomp := s.payloadFlags(line)
 		if comp {
 			completed = true
 		}
@@ -697,7 +749,7 @@ func (s *streamCompletionTracker) Observe(payload []byte) (completed, incomplete
 			data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte("data:")))
 		}
 		if len(data) >= 2 && data[0] == '{' && data[len(data)-1] == '}' && json.Valid(data) {
-			comp, incomp := jsonObjectCompletionFlags(data)
+			comp, incomp := s.classifyObject(data, true)
 			if comp {
 				completed = true
 			}
@@ -740,10 +792,14 @@ func (s *streamCompletionTracker) Flush() (completed, incomplete bool) {
 	}
 	rem := s.lineBuf
 	s.lineBuf = nil
-	return streamPayloadCompletionFlags(rem)
+	return s.payloadFlags(rem)
 }
 
 func streamPayloadCompletionFlags(payload []byte) (completed, incomplete bool) {
+	return (&streamCompletionTracker{}).payloadFlags(payload)
+}
+
+func (s *streamCompletionTracker) payloadFlags(payload []byte) (completed, incomplete bool) {
 	if len(payload) == 0 {
 		return false, false
 	}
@@ -762,7 +818,7 @@ func streamPayloadCompletionFlags(payload []byte) (completed, incomplete bool) {
 		if len(data) < 2 || data[0] != '{' || data[len(data)-1] != '}' {
 			continue
 		}
-		comp, incomp := jsonObjectCompletionFlags(data)
+		comp, incomp := s.classifyObject(data, true)
 		if comp {
 			completed = true
 		}
@@ -833,17 +889,22 @@ func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
 }
 
 func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractionsSSE bool) (completed, incomplete bool) {
+	return (&streamCompletionTracker{}).classifyObject(rawJSON, includeInteractionsSSE)
+}
+
+func (s *streamCompletionTracker) classifyObject(rawJSON []byte, includeInteractionsSSE bool) (completed, incomplete bool) {
 	var obj map[string]any
 	if err := json.Unmarshal(rawJSON, &obj); err != nil || len(obj) == 0 {
 		return false, false
 	}
 	if obj["error"] != nil {
+		s.terminalFailure = true
 		return false, true
 	}
 	eventType, _ := obj["type"].(string)
 	eventType = strings.TrimSpace(eventType)
 	usedEventTypeField := false
-	if includeInteractionsSSE && eventType == "" {
+	if includeInteractionsSSE && eventType == "" && (s.format == "" || s.format == sdktranslator.FormatInteractions) {
 		if interactionEventType, ok := obj["event_type"].(string); ok {
 			eventType = strings.TrimSpace(interactionEventType)
 			usedEventTypeField = eventType != ""
@@ -852,7 +913,8 @@ func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractio
 	status, _ := obj["status"].(string)
 	status = strings.ToLower(strings.TrimSpace(status))
 	respObj, hasRespObj := obj["response"].(map[string]any)
-	if hasRespObj {
+	if hasRespObj && (s.format == "" || s.format == sdktranslator.FormatOpenAIResponse || s.format == sdktranslator.FormatCodex || s.format == sdktranslator.FormatOpenAIDecisions) {
+		s.terminalFailure = s.terminalFailure || respObj["error"] != nil
 		if respObj["error"] != nil || respObj["incomplete_details"] != nil {
 			incomplete = true
 		}
@@ -861,7 +923,7 @@ func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractio
 		}
 	}
 	isInteraction := false
-	if includeInteractionsSSE {
+	if includeInteractionsSSE && (s.format == "" || s.format == sdktranslator.FormatInteractions) {
 		if obj["incomplete_details"] != nil {
 			incomplete = true
 		}
@@ -870,6 +932,7 @@ func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractio
 		interactionObj, hasInteractionObj := obj["interaction"].(map[string]any)
 		isInteraction = hasInteractionObj || objectType == "interaction"
 		if hasInteractionObj {
+			s.terminalFailure = s.terminalFailure || interactionObj["error"] != nil
 			if interactionObj["error"] != nil || interactionObj["incomplete_details"] != nil {
 				incomplete = true
 			}
@@ -886,8 +949,74 @@ func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractio
 			}
 		}
 	}
+	switch eventType {
+	case "error", "response.failed", "response.cancelled", "response.canceled", "interaction.failed", "interaction.cancelled", "interaction.canceled":
+		s.terminalFailure = true
+	}
+	// A terminal for an unrelated protocol cannot establish recovery. An
+	// unspecified SDK format retains the shared multi-protocol classifier.
+	switch s.format {
+	case sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex, sdktranslator.FormatOpenAIDecisions:
+		if eventType != "response.completed" && eventType != "response.done" && eventType != "response.incomplete" {
+			return false, false
+		}
+		if obj["incomplete_details"] != nil {
+			incomplete = true
+		}
+		if status != "" && status != "completed" && status != "incomplete" {
+			s.terminalFailure = true
+		}
+	case sdktranslator.FormatClaude:
+		if eventType == "message_stop" {
+			return true, false
+		}
+		if eventType == "message_delta" {
+			delta, _ := obj["delta"].(map[string]any)
+			reason, _ := delta["stop_reason"].(string)
+			return anthropicStopReasonFlags(reason)
+		}
+		return false, false
+	case sdktranslator.FormatInteractions:
+		switch eventType {
+		case "interaction.completed", "interaction.complete", "interaction.done", "interaction.incomplete":
+		case "finish":
+			if !usedEventTypeField {
+				return false, false
+			}
+		case "":
+			if !isInteraction {
+				return false, false
+			}
+		default:
+			return false, false
+		}
+		if status != "" && status != "completed" && status != "requires_action" && status != "incomplete" {
+			return false, false
+		}
+	case sdktranslator.FormatOpenAI:
+		if eventType != "" {
+			return false, false
+		}
+		choices, _ := obj["choices"].([]any)
+		return chatChoicesCompletionFlags(choices)
+	case sdktranslator.FormatGemini, sdktranslator.FormatAntigravity:
+		if eventType != "" {
+			return false, false
+		}
+		candidates, _ := obj["candidates"].([]any)
+		if len(candidates) == 0 {
+			candidates, _ = respObj["candidates"].([]any)
+		}
+		return geminiCandidatesCompletionFlags(candidates)
+	case "openai-image":
+		if eventType == "image_generation.completed" || eventType == "image_edit.completed" {
+			s.done = true
+		}
+		return false, false
+	}
 	switch status {
 	case "incomplete", "failed", "cancelled", "canceled":
+		s.terminalFailure = s.terminalFailure || status != "incomplete"
 		return false, true
 	case "completed", "requires_action":
 		if isInteraction {
@@ -933,23 +1062,13 @@ func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractio
 			}
 		}
 	}
+	if s.format == sdktranslator.FormatInteractions {
+		return completed, incomplete
+	}
 	if choices, ok := obj["choices"].([]any); ok {
-		for _, item := range choices {
-			choice, okChoice := item.(map[string]any)
-			if !okChoice {
-				continue
-			}
-			fr, okFR := choice["finish_reason"].(string)
-			if !okFR {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(fr)) {
-			case "length", "content_filter":
-				incomplete = true
-			case "stop", "tool_calls", "function_call", "end_turn":
-				completed = true
-			}
-		}
+		comp, incomp := chatChoicesCompletionFlags(choices)
+		completed = completed || comp
+		incomplete = incomplete || incomp
 	}
 	if candidates, ok := obj["candidates"].([]any); ok {
 		candCompleted, candIncomplete := geminiCandidatesCompletionFlags(candidates)
@@ -969,6 +1088,26 @@ func jsonObjectCompletionFlagsWithInteractions(rawJSON []byte, includeInteractio
 			if candIncomplete {
 				incomplete = true
 			}
+		}
+	}
+	return completed, incomplete
+}
+
+func chatChoicesCompletionFlags(choices []any) (completed, incomplete bool) {
+	for _, item := range choices {
+		choice, okChoice := item.(map[string]any)
+		if !okChoice {
+			continue
+		}
+		fr, okFR := choice["finish_reason"].(string)
+		if !okFR {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(fr)) {
+		case "length", "content_filter":
+			incomplete = true
+		case "stop", "tool_calls", "function_call", "end_turn":
+			completed = true
 		}
 	}
 	return completed, incomplete
@@ -1042,6 +1181,12 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 	var lastErr error
 	var upstreamErr error
 	didRefreshOnUnauthorized := false
+	if probeSingleAttempt(ctx) {
+		allowRetry = false
+		if len(execModels) > 1 {
+			execModels = execModels[:1]
+		}
+	}
 	for idx, execModel := range execModels {
 		execCtx := withUpstreamAttemptProvider(m.newUpstreamAttemptContext(baseCtx), provider)
 		resultModel := m.stateModelForExecution(auth, routeModel, execModel, pooled)
@@ -1133,7 +1278,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				return
 			}
 			attemptCleaned = true
-			if res != nil && res.Chunks != nil {
+			if res != nil && res.Chunks != nil && !drainProbeStream(execCtx, provider, res.Chunks, nil) {
 				discardStreamChunks(res.Chunks)
 			}
 		}
@@ -1151,7 +1296,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				if recorded.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
 					m.recordCanceledUpstreamCooldown(execCtx, resolveAttemptAuth(), provider, resultModel, routeModel, execOpts, err, ephemeralResult, executionSeq)
 				}
-				if res != nil && res.Chunks != nil {
+				if res != nil && res.Chunks != nil && !drainProbeStream(execCtx, provider, res.Chunks, nil) {
 					discardStreamChunks(res.Chunks)
 				}
 				return
@@ -1172,6 +1317,11 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var streamResult *cliproxyexecutor.StreamResult
 		errStream := errIntercept
 		if errStream == nil {
+			if errProbe := m.validateProbeDispatch(attemptCtx, auth, routeModel, execOpts); errProbe != nil {
+				abandonAttempt(nil)
+				return nil, errProbe
+			}
+			markProbeDispatch(attemptCtx)
 			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 		}
 		syncActiveAuth()
