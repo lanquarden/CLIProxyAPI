@@ -1,0 +1,88 @@
+name: Publish reviewed Linux image
+on:
+  push:
+    branches: [release/scoped-codex-recovery]
+    paths: [.github/workflows/scoped-image.yml]
+permissions: {}
+concurrency: scoped-codex-recovery
+jobs:
+  publish:
+    if: github.repository == 'lanquarden/CLIProxyAPI' && github.actor == 'lanquarden' && github.triggering_actor == 'lanquarden'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/lanquarden/cliproxyapi
+      SOURCE: eea07fb1caa67eb1888f452feac7fb08fb10fb31
+      TREE: 62113d8ab6a6edafea1db9ae40ea7a50da496ec3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Build from exact reviewed tree and pinned amd64 base images
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          test -z "$(git status --porcelain)"
+          mkdir "$RUNNER_TEMP/src"
+          git archive "$SOURCE" | tar -xf - -C "$RUNNER_TEMP/src"
+          printf '\n!LICENSE\n' >> "$RUNNER_TEMP/src/.dockerignore"
+          docker build --platform linux/amd64 --provenance=false --build-arg REV="$SOURCE" \
+            --label org.opencontainers.image.source=https://github.com/lanquarden/CLIProxyAPI \
+            --label org.opencontainers.image.revision="$SOURCE" \
+            -t "$IMAGE:$SOURCE" -f - "$RUNNER_TEMP/src" <<'BUILD'
+          FROM golang:1.26.11-bookworm@sha256:66c04b389c4b0a2e0f0d51f3a37de0109650887a321b2a3b8cd9f573d7490a01 AS builder
+          WORKDIR /src
+          ENV GOTOOLCHAIN=local
+          COPY go.mod go.sum ./
+          RUN cp go.sum /tmp/locked && go mod download && cmp /tmp/locked go.sum && go mod verify
+          COPY . .
+          ARG REV
+          RUN --network=none CGO_ENABLED=1 go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X main.Version=recovery-${REV} -X main.Commit=${REV}" -o /proxy ./cmd/server/
+          FROM debian:bookworm@sha256:33fc44453a598baa52b37ff6508fda79efcf6a2accca7c211eb59251ced5c300
+          COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+          COPY --from=builder /usr/share/zoneinfo/ /usr/share/zoneinfo/
+          ENV TZ=Asia/Shanghai
+          WORKDIR /CLIProxyAPI
+          COPY --from=builder /proxy ./CLIProxyAPI
+          COPY config.example.yaml ./
+          COPY LICENSE ./
+          EXPOSE 8317
+          CMD ["./CLIProxyAPI"]
+          BUILD
+          docker run --rm --network none --read-only --user 65534:65534 --cap-drop ALL "$IMAGE:$SOURCE" -help
+      - name: Publish only this source tag
+        id: push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s' "$TOKEN" | docker login ghcr.io -u lanquarden --password-stdin
+          unset TOKEN
+          docker push "$IMAGE:$SOURCE"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$SOURCE")
+          test "${ref%@*}" = "$IMAGE"
+          digest=${ref#*@}
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign workflow provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          create-storage-record: false
+      - name: Sign exact input source binding
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          create-storage-record: false
+          predicate-type: https://github.com/lanquarden/CLIProxyAPI/attestations/source/v1
+          predicate: '{"repository":"https://github.com/lanquarden/CLIProxyAPI","commit":"${{ env.SOURCE }}","tree":"${{ env.TREE }}"}'
