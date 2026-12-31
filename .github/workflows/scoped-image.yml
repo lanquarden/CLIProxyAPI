@@ -56,7 +56,7 @@ jobs:
           EXPOSE 8317
           CMD ["./CLIProxyAPI"]
           BUILD
-          docker run --rm --network none --read-only --user 65534:65534 --cap-drop ALL "$IMAGE:$SOURCE" -help
+          docker run --rm --network none --read-only --user 65534:65534 --cap-drop ALL "$IMAGE:$SOURCE" /CLIProxyAPI/CLIProxyAPI -help
       - name: Publish only this source tag
         id: push
         env:
